@@ -61,6 +61,8 @@
 #include "hw/char/serial-isa.h"
 #include "hw/rtc/mc146818rtc.h"
 #include "exec/cpu-common.h"
+#include "qemu/bswap.h"
+#include "system/system.h"
 
 #include <libfdt.h>
 
@@ -772,16 +774,16 @@ static void *pnv_dt_create(MachineState *machine)
     /* Advertise support for MPIPL */
     pnv_dt_mpipl_dump(pnv, fdt);
 
-    /* Set hrmor
-     * Hardcoded value of 4G offset, 4G size
+    /*
+     * hrmor node. With the "hrmor" machine option the firmware is entered
+     * with HRMOR already programmed, "offset" is that value and "size" the
+     * RAM that remains reachable through it. Without the option the legacy
+     * flow is kept: the kernel relocates itself, 4G offset, 4G size.
      */
     int hnode = fdt_add_subnode(fdt, 0, "hrmor");
-
-    #define KB 1024
-    #define MB KB*KB
-    #define GB KB*MB
-    uint64_t hrmor_offset = cpu_to_fdt64(4ull * GB);
-    uint64_t size = cpu_to_fdt64(4ull * GB);
+    uint64_t hrmor_offset = cpu_to_fdt64(pnv->hrmor ? pnv->hrmor : 4ull * GiB);
+    uint64_t size = cpu_to_fdt64(pnv->hrmor ? MACHINE(pnv)->ram_size - pnv->hrmor
+                                            : 4ull * GiB);
 
     _FDT((fdt_setprop(fdt, hnode, "offset", &hrmor_offset, sizeof(hrmor_offset))));
     _FDT((fdt_setprop(fdt, hnode, "size", &size, sizeof(size))));
@@ -862,11 +864,11 @@ static void pnv_reset(MachineState *machine, ResetType type)
             .thread_size = cpu_to_be32(sizeof(MpiplPreservedCPUState)),
         };
 
-        physical_memory_write(PROC_DUMP_AREA_OFF, &proc_area,
+        physical_memory_write(pnv->hrmor + PROC_DUMP_AREA_OFF, &proc_area,
                 sizeof(proc_area));
     }
 
-    physical_memory_write(PNV_FDT_ADDR, fdt, fdt_totalsize(fdt));
+    physical_memory_write(pnv->hrmor + PNV_FDT_ADDR, fdt, fdt_totalsize(fdt));
 
     /* Free previous device tree set by pnv_init/reset/machine_init_done */
     g_free(machine->fdt);
@@ -1057,16 +1059,18 @@ static uint64_t pnv_chip_get_ram_size(PnvMachineState *pnv, int chip_id)
     MachineState *machine = MACHINE(pnv);
     uint64_t ram_per_chip;
 
-    assert(machine->ram_size >= 1 * GiB);
+    uint64_t ram_size = machine->ram_size - pnv->hrmor;
 
-    ram_per_chip = machine->ram_size / pnv->num_chips;
+    assert(ram_size >= 1 * GiB);
+
+    ram_per_chip = ram_size / pnv->num_chips;
     if (ram_per_chip >= 1 * GiB) {
         return QEMU_ALIGN_DOWN(ram_per_chip, 1 * MiB);
     }
 
     assert(pnv->num_chips > 1);
 
-    ram_per_chip = (machine->ram_size - 1 * GiB) / (pnv->num_chips - 1);
+    ram_per_chip = (ram_size - 1 * GiB) / (pnv->num_chips - 1);
     return chip_id == 0 ? 1 * GiB : QEMU_ALIGN_DOWN(ram_per_chip, 1 * MiB);
 }
 
@@ -1099,6 +1103,117 @@ static void pnv_machine_init_done(Notifier *notifier, void *data)
         machine->fdt = pnv_dt_create(machine);
         _FDT((fdt_pack(machine->fdt)));
     }
+}
+
+/*
+ * HRMOR guard: with "hrmor=N" nothing may touch RAM in [0, N): CPUs reach RAM
+ * through HRMOR (+N) and devices must be programmed with raw addresses that
+ * already include it. A pass-through region with a higher priority than RAM
+ * sees every access (CPU loads/stores/fetches, DMA, loader, gdb), reports it
+ * and forwards it to the real RAM so behaviour is unchanged.
+ */
+#define HRMOR_GUARD_LOG_MAX 64
+
+typedef struct PnvHrmorGuard {
+    MemoryRegion mr;
+    AddressSpace ram_as;
+    Notifier exit;
+    uint64_t size;
+    uint64_t count[2][2];           /* [is_write][from_cpu] */
+    uint64_t first, last;
+} PnvHrmorGuard;
+
+static PnvHrmorGuard *hrmor_guard;
+
+static void pnv_hrmor_guard_report(PnvHrmorGuard *g, hwaddr addr,
+                                   unsigned size, bool is_write)
+{
+    bool from_cpu = current_cpu != NULL;
+    uint64_t total;
+
+    g->count[is_write][from_cpu]++;
+    total = g->count[0][0] + g->count[0][1] + g->count[1][0] + g->count[1][1];
+    if (total == 1 || addr < g->first) {
+        g->first = addr;
+    }
+    if (addr > g->last) {
+        g->last = addr;
+    }
+    if (total <= HRMOR_GUARD_LOG_MAX) {
+        if (from_cpu) {
+            error_report("hrmor-guard: LOW MEMORY %s 0x%" HWADDR_PRIx
+                         " size %u by cpu %d nip 0x%" PRIx64,
+                         is_write ? "write" : "read", addr, size,
+                         current_cpu->cpu_index,
+                         (uint64_t)POWERPC_CPU(current_cpu)->env.nip);
+        } else {
+            error_report("hrmor-guard: LOW MEMORY %s 0x%" HWADDR_PRIx
+                         " size %u by non-CPU master (device/loader)",
+                         is_write ? "write" : "read", addr, size);
+        }
+    }
+}
+
+static uint64_t pnv_hrmor_guard_read(void *opaque, hwaddr addr, unsigned size)
+{
+    PnvHrmorGuard *g = opaque;
+    uint8_t buf[8] = { 0 };
+
+    pnv_hrmor_guard_report(g, addr, size, false);
+    address_space_read(&g->ram_as, addr, MEMTXATTRS_UNSPECIFIED, buf, size);
+    return ldn_le_p(buf, size);
+}
+
+static void pnv_hrmor_guard_write(void *opaque, hwaddr addr, uint64_t val,
+                                  unsigned size)
+{
+    PnvHrmorGuard *g = opaque;
+    uint8_t buf[8];
+
+    pnv_hrmor_guard_report(g, addr, size, true);
+    stn_le_p(buf, size, val);
+    address_space_write(&g->ram_as, addr, MEMTXATTRS_UNSPECIFIED, buf, size);
+}
+
+static const MemoryRegionOps pnv_hrmor_guard_ops = {
+    .read = pnv_hrmor_guard_read,
+    .write = pnv_hrmor_guard_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 8, .unaligned = true },
+    .impl = { .min_access_size = 1, .max_access_size = 8, .unaligned = true },
+};
+
+static void pnv_hrmor_guard_exit(Notifier *n, void *data)
+{
+    PnvHrmorGuard *g = container_of(n, PnvHrmorGuard, exit);
+    uint64_t total = g->count[0][0] + g->count[0][1] +
+                     g->count[1][0] + g->count[1][1];
+
+    fprintf(stderr, "hrmor-guard: window [0, 0x%" PRIx64 ")\n", g->size);
+    if (!total) {
+        fprintf(stderr, "hrmor-guard: RESULT OK, no access below hrmor\n");
+        return;
+    }
+    fprintf(stderr,
+            "hrmor-guard: RESULT VIOLATIONS %" PRIu64 " (cpu: %" PRIu64
+            " read, %" PRIu64 " write; non-cpu: %" PRIu64 " read, %" PRIu64
+            " write), lowest 0x%" PRIx64 " highest 0x%" PRIx64 "\n",
+            total, g->count[0][1], g->count[1][1], g->count[0][0],
+            g->count[1][0], g->first, g->last);
+}
+
+static void pnv_hrmor_guard_init(MachineState *machine, uint64_t hrmor)
+{
+    PnvHrmorGuard *g = g_new0(PnvHrmorGuard, 1);
+
+    g->size = MIN(hrmor, machine->ram_size);
+    address_space_init(&g->ram_as, machine->ram, "hrmor-guard-ram");
+    memory_region_init_io(&g->mr, OBJECT(machine), &pnv_hrmor_guard_ops, g,
+                          "hrmor-guard", g->size);
+    memory_region_add_subregion_overlap(get_system_memory(), 0, &g->mr, 1);
+    g->exit.notify = pnv_hrmor_guard_exit;
+    qemu_add_exit_notifier(&g->exit);
+    hrmor_guard = g;
 }
 
 static void pnv_init(MachineState *machine)
@@ -1138,6 +1253,14 @@ static void pnv_init(MachineState *machine)
 
     memory_region_add_subregion(get_system_memory(), 0, machine->ram);
 
+    if (pnv->hrmor_guard) {
+        if (!pnv->hrmor) {
+            error_report("hrmor-guard requires hrmor to be set");
+            exit(EXIT_FAILURE);
+        }
+        pnv_hrmor_guard_init(machine, pnv->hrmor);
+    }
+
     /*
      * Create our simple PNOR device
      */
@@ -1174,14 +1297,15 @@ static void pnv_init(MachineState *machine)
     /* load kernel */
     if (machine->kernel_filename) {
         load_image_targphys(machine->kernel_filename,
-                            KERNEL_LOAD_ADDR, KERNEL_MAX_SIZE, &error_fatal);
+                            pnv->hrmor + KERNEL_LOAD_ADDR, KERNEL_MAX_SIZE,
+                            &error_fatal);
     }
 
     /* load initrd */
     if (machine->initrd_filename) {
         pnv->initrd_base = INITRD_LOAD_ADDR;
         pnv->initrd_size = load_image_targphys(machine->initrd_filename,
-                                               pnv->initrd_base,
+                                               pnv->hrmor + pnv->initrd_base,
                                                INITRD_MAX_SIZE, &error_fatal);
     }
 
@@ -3347,6 +3471,42 @@ static void pnv_machine_set_hb(Object *obj, bool value, Error **errp)
     }
 }
 
+static void pnv_machine_get_hrmor(Object *obj, Visitor *v, const char *name,
+                                  void *opaque, Error **errp)
+{
+    PnvMachineState *pnv = PNV_MACHINE(obj);
+
+    visit_type_uint64(v, name, &pnv->hrmor, errp);
+}
+
+static void pnv_machine_set_hrmor(Object *obj, Visitor *v, const char *name,
+                                  void *opaque, Error **errp)
+{
+    PnvMachineState *pnv = PNV_MACHINE(obj);
+    uint64_t value;
+
+    if (!visit_type_uint64(v, name, &value, errp)) {
+        return;
+    }
+    if (value & (value - 1)) {
+        error_setg(errp, "hrmor must be zero or a power of two");
+        return;
+    }
+    pnv->hrmor = value;
+    /* skiboot is loaded at, and every thread starts with HRMOR = this */
+    pnv->fw_load_addr = value;
+}
+
+static bool pnv_machine_get_hrmor_guard(Object *obj, Error **errp)
+{
+    return PNV_MACHINE(obj)->hrmor_guard;
+}
+
+static void pnv_machine_set_hrmor_guard(Object *obj, bool value, Error **errp)
+{
+    PNV_MACHINE(obj)->hrmor_guard = value;
+}
+
 static void pnv_machine_power8_class_init(ObjectClass *oc, const void *data)
 {
     MachineClass *mc = MACHINE_CLASS(oc);
@@ -3603,6 +3763,19 @@ static void pnv_machine_class_init(ObjectClass *oc, const void *data)
                                    pnv_machine_get_hb, pnv_machine_set_hb);
     object_class_property_set_description(oc, "hb-mode",
                               "Use a hostboot like boot loader");
+
+    object_class_property_add(oc, "hrmor", "uint64",
+                              pnv_machine_get_hrmor, pnv_machine_set_hrmor,
+                              NULL, NULL);
+    object_class_property_set_description(oc, "hrmor",
+        "Start all threads with HRMOR set and load firmware/kernel/initrd/dtb "
+        "at this offset");
+
+    object_class_property_add_bool(oc, "hrmor-guard",
+                                   pnv_machine_get_hrmor_guard,
+                                   pnv_machine_set_hrmor_guard);
+    object_class_property_set_description(oc, "hrmor-guard",
+        "Report every access to RAM below hrmor (debug)");
 }
 
 #define DEFINE_PNV8_CHIP_TYPE(type, class_initfn) \
