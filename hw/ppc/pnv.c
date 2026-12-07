@@ -777,16 +777,20 @@ static void *pnv_dt_create(MachineState *machine)
     /*
      * hrmor node. With the "hrmor" machine option the firmware is entered
      * with HRMOR already programmed, "offset" is that value and "size" the
-     * RAM that remains reachable through it. Without the option the legacy
-     * flow is kept: the kernel relocates itself, 4G offset, 4G size.
+     * RAM that remains reachable through it. Without the option this is a
+     * normal bring-up (HRMOR = 0, nothing relocated): no node, so firmware
+     * and kernel keep a zero offset.
      */
-    int hnode = fdt_add_subnode(fdt, 0, "hrmor");
-    uint64_t hrmor_offset = cpu_to_fdt64(pnv->hrmor ? pnv->hrmor : 4ull * GiB);
-    uint64_t size = cpu_to_fdt64(pnv->hrmor ? MACHINE(pnv)->ram_size - pnv->hrmor
-                                            : 4ull * GiB);
+    if (pnv->hrmor) {
+        int hnode = fdt_add_subnode(fdt, 0, "hrmor");
+        uint64_t hrmor_offset = cpu_to_fdt64(pnv->hrmor);
+        uint64_t size = cpu_to_fdt64(MACHINE(pnv)->ram_size - pnv->hrmor);
 
-    _FDT((fdt_setprop(fdt, hnode, "offset", &hrmor_offset, sizeof(hrmor_offset))));
-    _FDT((fdt_setprop(fdt, hnode, "size", &size, sizeof(size))));
+        _FDT(hnode);
+        _FDT((fdt_setprop(fdt, hnode, "offset", &hrmor_offset,
+                          sizeof(hrmor_offset))));
+        _FDT((fdt_setprop(fdt, hnode, "size", &size, sizeof(size))));
+    }
 
     return fdt;
 }
@@ -3476,7 +3480,7 @@ static void pnv_machine_get_hrmor(Object *obj, Visitor *v, const char *name,
 {
     PnvMachineState *pnv = PNV_MACHINE(obj);
 
-    visit_type_uint64(v, name, &pnv->hrmor, errp);
+    visit_type_size(v, name, &pnv->hrmor, errp);
 }
 
 static void pnv_machine_set_hrmor(Object *obj, Visitor *v, const char *name,
@@ -3485,7 +3489,7 @@ static void pnv_machine_set_hrmor(Object *obj, Visitor *v, const char *name,
     PnvMachineState *pnv = PNV_MACHINE(obj);
     uint64_t value;
 
-    if (!visit_type_uint64(v, name, &value, errp)) {
+    if (!visit_type_size(v, name, &value, errp)) {
         return;
     }
     if (value & (value - 1)) {
@@ -3764,12 +3768,12 @@ static void pnv_machine_class_init(ObjectClass *oc, const void *data)
     object_class_property_set_description(oc, "hb-mode",
                               "Use a hostboot like boot loader");
 
-    object_class_property_add(oc, "hrmor", "uint64",
+    object_class_property_add(oc, "hrmor", "size",
                               pnv_machine_get_hrmor, pnv_machine_set_hrmor,
                               NULL, NULL);
     object_class_property_set_description(oc, "hrmor",
         "Start all threads with HRMOR set and load firmware/kernel/initrd/dtb "
-        "at this offset");
+        "at this offset (power of two, e.g. 4G, 512M or 0x100000000)");
 
     object_class_property_add_bool(oc, "hrmor-guard",
                                    pnv_machine_get_hrmor_guard,
