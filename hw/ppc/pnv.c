@@ -1065,6 +1065,11 @@ static uint64_t pnv_chip_get_ram_size(PnvMachineState *pnv, int chip_id)
 
     uint64_t ram_size = machine->ram_size - pnv->hrmor;
 
+    /* Dual kernel: the one chip's RAM is window A, [0, b_hrmor) */
+    if (pnv->b_hrmor) {
+        return pnv->b_hrmor;
+    }
+
     assert(ram_size >= 1 * GiB);
 
     ram_per_chip = ram_size / pnv->num_chips;
@@ -1265,6 +1270,36 @@ static void pnv_init(MachineState *machine)
         pnv_hrmor_guard_init(machine, pnv->hrmor);
     }
 
+    if (pnv->b_hrmor) {
+        uint64_t b_ram = machine->ram_size - pnv->b_hrmor;
+
+        if (!strcmp(mc->name, "powernv8")) {
+            error_report("b-hrmor is only supported on the powernv9, "
+                         "powernv10 and powernv11 machines");
+            exit(EXIT_FAILURE);
+        }
+
+        if (pnv->hrmor || pnv->fw_load_addr || pnv->hrmor_guard ||
+            machine->dtb || pnv->big_core) {
+            error_report("b-hrmor cannot be combined with hrmor, hrmor-guard,"
+                         " hb-mode, big-core or -dtb");
+            exit(EXIT_FAILURE);
+        }
+        if (pnv->b_hrmor < 1 * GiB || machine->ram_size < pnv->b_hrmor ||
+            b_ram < 1 * GiB || b_ram > pnv->b_hrmor) {
+            error_report("b-hrmor needs 1G <= RAM - b-hrmor <= b-hrmor "
+                         "(RAM 0x%" PRIx64 ", b-hrmor 0x%" PRIx64 ")",
+                         (uint64_t)machine->ram_size, pnv->b_hrmor);
+            exit(EXIT_FAILURE);
+        }
+        if (machine->smp.max_cpus != machine->smp.cores * machine->smp.threads
+            || machine->smp.cores < 2) {
+            error_report("b-hrmor needs one chip with at least 2 cores "
+                         "(-smp N,threads=1 with N >= 2)");
+            exit(EXIT_FAILURE);
+        }
+    }
+
     /*
      * Create our simple PNOR device
      */
@@ -1296,6 +1331,10 @@ static void pnv_init(MachineState *machine)
 
     load_image_targphys(fw_filename, pnv->fw_load_addr, FW_MAX_SIZE,
                         &error_fatal);
+    if (pnv->b_hrmor) {
+        load_image_targphys(fw_filename, pnv->b_hrmor + FW_LOAD_ADDR,
+                            FW_MAX_SIZE, &error_fatal);
+    }
     g_free(fw_filename);
 
     /* load kernel */
@@ -1303,6 +1342,11 @@ static void pnv_init(MachineState *machine)
         load_image_targphys(machine->kernel_filename,
                             pnv->hrmor + KERNEL_LOAD_ADDR, KERNEL_MAX_SIZE,
                             &error_fatal);
+        if (pnv->b_hrmor) {
+            load_image_targphys(machine->kernel_filename,
+                                pnv->b_hrmor + KERNEL_LOAD_ADDR,
+                                KERNEL_MAX_SIZE, &error_fatal);
+        }
     }
 
     /* load initrd */
@@ -1311,6 +1355,11 @@ static void pnv_init(MachineState *machine)
         pnv->initrd_size = load_image_targphys(machine->initrd_filename,
                                                pnv->hrmor + pnv->initrd_base,
                                                INITRD_MAX_SIZE, &error_fatal);
+        if (pnv->b_hrmor) {
+            load_image_targphys(machine->initrd_filename,
+                                pnv->b_hrmor + pnv->initrd_base,
+                                INITRD_MAX_SIZE, &error_fatal);
+        }
     }
 
     /* load dtb if passed */
@@ -3143,7 +3192,10 @@ static void pnv_chip_core_realize(PnvChip *chip, Error **errp)
                                 core_hwid, &error_fatal);
         object_property_set_int(OBJECT(pnv_core), "hwid", core_hwid,
                                 &error_fatal);
-        object_property_set_int(OBJECT(pnv_core), "hrmor", pnv->fw_load_addr,
+        object_property_set_int(OBJECT(pnv_core), "hrmor",
+                                pnv->b_hrmor &&
+                                i >= (chip->nr_cores + 1) / 2 ?
+                                pnv->b_hrmor : pnv->fw_load_addr,
                                 &error_fatal);
         object_property_set_bool(OBJECT(pnv_core), "big-core", chip->big_core,
                                 &error_fatal);
@@ -3501,6 +3553,32 @@ static void pnv_machine_set_hrmor(Object *obj, Visitor *v, const char *name,
     pnv->fw_load_addr = value;
 }
 
+static void pnv_machine_get_b_hrmor(Object *obj, Visitor *v,
+                                    const char *name, void *opaque,
+                                    Error **errp)
+{
+    PnvMachineState *pnv = PNV_MACHINE(obj);
+
+    visit_type_size(v, name, &pnv->b_hrmor, errp);
+}
+
+static void pnv_machine_set_b_hrmor(Object *obj, Visitor *v,
+                                    const char *name, void *opaque,
+                                    Error **errp)
+{
+    PnvMachineState *pnv = PNV_MACHINE(obj);
+    uint64_t value;
+
+    if (!visit_type_size(v, name, &value, errp)) {
+        return;
+    }
+    if (value & (value - 1)) {
+        error_setg(errp, "b-hrmor must be zero or a power of two");
+        return;
+    }
+    pnv->b_hrmor = value;
+}
+
 static bool pnv_machine_get_hrmor_guard(Object *obj, Error **errp)
 {
     return PNV_MACHINE(obj)->hrmor_guard;
@@ -3774,6 +3852,14 @@ static void pnv_machine_class_init(ObjectClass *oc, const void *data)
     object_class_property_set_description(oc, "hrmor",
         "Start all threads with HRMOR set and load firmware/kernel/initrd/dtb "
         "at this offset (power of two, e.g. 4G, 512M or 0x100000000)");
+
+    object_class_property_add(oc, "b-hrmor", "size",
+                              pnv_machine_get_b_hrmor, pnv_machine_set_b_hrmor,
+                              NULL, NULL);
+    object_class_property_set_description(oc, "b-hrmor",
+        "Dual kernel: run a second kernel (own skiboot, same images) in the "
+        "RAM window starting here (power of two, e.g. 4G). Kernel A gets "
+        "RAM [0, b-hrmor) and the first half of the cores, B the rest");
 
     object_class_property_add_bool(oc, "hrmor-guard",
                                    pnv_machine_get_hrmor_guard,

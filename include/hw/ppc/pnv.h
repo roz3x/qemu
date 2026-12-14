@@ -103,6 +103,7 @@ struct PnvMachineState {
     hwaddr       fw_load_addr;
     uint64_t     hrmor; /* non-zero: firmware+kernel run HRMOR-relocated from reset */
     bool         hrmor_guard; /* trap and report any access to RAM below hrmor */
+    uint64_t     b_hrmor; /* non-zero: dual kernel, B's window start and HRMOR */
 
     bool         big_core;
     bool         lpar_per_core;
