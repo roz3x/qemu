@@ -104,6 +104,7 @@ struct PnvMachineState {
     uint64_t     hrmor; /* non-zero: firmware+kernel run HRMOR-relocated from reset */
     bool         hrmor_guard; /* trap and report any access to RAM below hrmor */
     uint64_t     b_hrmor; /* non-zero: dual kernel, B's window start and HRMOR */
+    int          dt_part; /* device tree being generated: 0 = A, 1 = B */
 
     bool         big_core;
     bool         lpar_per_core;
@@ -113,6 +114,7 @@ struct PnvMachineState {
 };
 
 PnvChip *pnv_get_chip(PnvMachineState *pnv, uint32_t chip_id);
+bool pnv_dt_core_in_part(PnvMachineState *pnv, PnvChip *chip, int core_idx);
 PnvChip *pnv_chip_add_phb(PnvChip *chip, PnvPHB *phb);
 
 #define PNV_FDT_ADDR          0x01000000

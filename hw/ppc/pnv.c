@@ -103,9 +103,16 @@ static const char *pnv_chip_core_typename(const PnvChip *o)
  */
 static void pnv_dt_memory(void *fdt, int chip_id, hwaddr start, hwaddr size)
 {
+    PnvMachineState *pnv = PNV_MACHINE(qdev_get_machine());
     char *mem_name;
     uint64_t mem_reg_property[2];
     int off;
+
+    if (pnv->b_hrmor && pnv->dt_part) {
+        /* Kernel B sees its window as RAM starting at 0 */
+        start = 0;
+        size = MACHINE(pnv)->ram_size - pnv->b_hrmor;
+    }
 
     mem_reg_property[0] = cpu_to_be64(start);
     mem_reg_property[1] = cpu_to_be64(size);
@@ -142,6 +149,17 @@ static int get_cpus_node(void *fdt)
  * device tree, used in XSCOM to address cores and in interrupt
  * servers.
  */
+/*
+ * Dual kernel (b-hrmor): A takes the first ceil(N/2) cores, B the rest.
+ * Without b-hrmor every core belongs to the one partition.
+ */
+bool pnv_dt_core_in_part(PnvMachineState *pnv, PnvChip *chip, int core_idx)
+{
+    bool is_b = pnv->b_hrmor && core_idx >= (chip->nr_cores + 1) / 2;
+
+    return !pnv->b_hrmor || is_b == !!pnv->dt_part;
+}
+
 static int pnv_dt_core(PnvChip *chip, PnvCore *pc, void *fdt)
 {
     PowerPCCPU *cpu = pc->threads[0];
@@ -414,6 +432,10 @@ static void pnv_chip_power9_dt_populate(PnvChip *chip, void *fdt)
         PnvCore *pnv_core = chip->cores[i];
         int offset;
 
+        if (!pnv_dt_core_in_part(PNV_MACHINE(qdev_get_machine()), chip, i)) {
+            continue;
+        }
+
         offset = pnv_dt_core(chip, pnv_core, fdt);
 
         _FDT((fdt_setprop(fdt, offset, "ibm,pa-features",
@@ -479,6 +501,10 @@ static void pnv_chip_power10_dt_populate(PnvChip *chip, void *fdt)
         PnvCore *pnv_core = chip->cores[i];
         int offset;
 
+        if (!pnv_dt_core_in_part(PNV_MACHINE(qdev_get_machine()), chip, i)) {
+            continue;
+        }
+
         offset = pnv_dt_core(chip, pnv_core, fdt);
 
         _FDT((fdt_setprop(fdt, offset, "ibm,pa-features",
@@ -509,6 +535,10 @@ static void pnv_chip_power11_dt_populate(PnvChip *chip, void *fdt)
     for (i = 0; i < chip->nr_cores; i++) {
         PnvCore *pnv_core = chip->cores[i];
         int offset;
+
+        if (!pnv_dt_core_in_part(PNV_MACHINE(qdev_get_machine()), chip, i)) {
+            continue;
+        }
 
         offset = pnv_dt_core(chip, pnv_core, fdt);
 
@@ -709,7 +739,7 @@ static void pnv_dt_mpipl_dump(PnvMachineState *pnv, void *fdt)
                     fw_load_area, sizeof(fw_load_area))));
 }
 
-static void *pnv_dt_create(MachineState *machine)
+static void *pnv_dt_create(MachineState *machine, int part)
 {
     PnvMachineClass *pmc = PNV_MACHINE_GET_CLASS(machine);
     PnvMachineState *pnv = PNV_MACHINE(machine);
@@ -717,6 +747,8 @@ static void *pnv_dt_create(MachineState *machine)
     char *buf;
     int off;
     int i;
+
+    pnv->dt_part = part;
 
     fdt = g_malloc0(FDT_MAX_SIZE);
     _FDT((fdt_create_empty_tree(fdt, FDT_MAX_SIZE)));
@@ -742,6 +774,12 @@ static void *pnv_dt_create(MachineState *machine)
     if (machine->kernel_cmdline) {
         _FDT((fdt_setprop_string(fdt, off, "bootargs",
                                  machine->kernel_cmdline)));
+    }
+
+    if (pnv->b_hrmor) {
+        /* Linux prefixes its log lines with [A] / [B] */
+        _FDT((fdt_setprop_string(fdt, off, "qemu,partition",
+                                 part ? "B" : "A")));
     }
 
     if (pnv->initrd_size) {
@@ -781,10 +819,11 @@ static void *pnv_dt_create(MachineState *machine)
      * normal bring-up (HRMOR = 0, nothing relocated): no node, so firmware
      * and kernel keep a zero offset.
      */
-    if (pnv->hrmor) {
+    if (pnv->hrmor || part) {
         int hnode = fdt_add_subnode(fdt, 0, "hrmor");
-        uint64_t hrmor_offset = cpu_to_fdt64(pnv->hrmor);
-        uint64_t size = cpu_to_fdt64(MACHINE(pnv)->ram_size - pnv->hrmor);
+        uint64_t hrmor_offset = cpu_to_fdt64(part ? pnv->b_hrmor : pnv->hrmor);
+        uint64_t size = cpu_to_fdt64(MACHINE(pnv)->ram_size -
+                                     (part ? pnv->b_hrmor : pnv->hrmor));
 
         _FDT(hnode);
         _FDT((fdt_setprop(fdt, hnode, "offset", &hrmor_offset,
@@ -792,6 +831,7 @@ static void *pnv_dt_create(MachineState *machine)
         _FDT((fdt_setprop(fdt, hnode, "size", &size, sizeof(size))));
     }
 
+    pnv->dt_part = 0;
     return fdt;
 }
 
@@ -825,7 +865,7 @@ static void pnv_reset(MachineState *machine, ResetType type)
 
     /* Only create new dt if not provided in -dtb */
     if (!machine->dtb) {
-        fdt = pnv_dt_create(machine);
+        fdt = pnv_dt_create(machine, 0);
         _FDT((fdt_pack(fdt)));
     } else {
         fdt = machine->fdt;
@@ -873,6 +913,16 @@ static void pnv_reset(MachineState *machine, ResetType type)
     }
 
     physical_memory_write(pnv->hrmor + PNV_FDT_ADDR, fdt, fdt_totalsize(fdt));
+
+    if (pnv->b_hrmor) {
+        /* Kernel B: its own generated device tree inside its window */
+        void *fdt_b = pnv_dt_create(machine, 1);
+
+        _FDT((fdt_pack(fdt_b)));
+        physical_memory_write(pnv->b_hrmor + PNV_FDT_ADDR, fdt_b,
+                              fdt_totalsize(fdt_b));
+        g_free(fdt_b);
+    }
 
     /* Free previous device tree set by pnv_init/reset/machine_init_done */
     g_free(machine->fdt);
@@ -1109,7 +1159,7 @@ static void pnv_machine_init_done(Notifier *notifier, void *data)
     }
 
     if (!machine->fdt) {
-        machine->fdt = pnv_dt_create(machine);
+        machine->fdt = pnv_dt_create(machine, 0);
         _FDT((fdt_pack(machine->fdt)));
     }
 }
