@@ -450,7 +450,10 @@ static void pnv_chip_power9_dt_populate(PnvChip *chip, void *fdt)
         pnv_dt_memory(fdt, chip->chip_id, chip->ram_start, chip->ram_size);
     }
 
-    pnv_dt_lpc(chip, fdt, 0, PNV9_LPCM_BASE(chip), PNV9_LPCM_SIZE);
+    /* Kernel B of a dual-kernel machine gets no LPC (no UART) */
+    if (!PNV_MACHINE(qdev_get_machine())->dt_part) {
+        pnv_dt_lpc(chip, fdt, 0, PNV9_LPCM_BASE(chip), PNV9_LPCM_SIZE);
+    }
 }
 
 /*
@@ -519,7 +522,10 @@ static void pnv_chip_power10_dt_populate(PnvChip *chip, void *fdt)
         pnv_dt_memory(fdt, chip->chip_id, chip->ram_start, chip->ram_size);
     }
 
-    pnv_dt_lpc(chip, fdt, 0, PNV10_LPCM_BASE(chip), PNV10_LPCM_SIZE);
+    /* Kernel B of a dual-kernel machine gets no LPC (no UART) */
+    if (!PNV_MACHINE(qdev_get_machine())->dt_part) {
+        pnv_dt_lpc(chip, fdt, 0, PNV10_LPCM_BASE(chip), PNV10_LPCM_SIZE);
+    }
 }
 
 static void pnv_chip_power11_dt_populate(PnvChip *chip, void *fdt)
@@ -554,7 +560,10 @@ static void pnv_chip_power11_dt_populate(PnvChip *chip, void *fdt)
         pnv_dt_memory(fdt, chip->chip_id, chip->ram_start, chip->ram_size);
     }
 
-    pnv_dt_lpc(chip, fdt, 0, PNV11_LPCM_BASE(chip), PNV11_LPCM_SIZE);
+    /* Kernel B of a dual-kernel machine gets no LPC (no UART) */
+    if (!PNV_MACHINE(qdev_get_machine())->dt_part) {
+        pnv_dt_lpc(chip, fdt, 0, PNV11_LPCM_BASE(chip), PNV11_LPCM_SIZE);
+    }
 }
 
 static void pnv_dt_rtc(ISADevice *d, void *fdt, int lpc_off)
@@ -782,6 +791,11 @@ static void *pnv_dt_create(MachineState *machine, int part)
                                  part ? "B" : "A")));
     }
 
+    if (part) {
+        /* No UART in B: skiboot's console and hvc0 go to the memcons */
+        _FDT((fdt_setprop(fdt, off, "sapphire,enable-dummy-console", NULL, 0)));
+    }
+
     if (pnv->initrd_size) {
         uint32_t start_prop = cpu_to_be32(pnv->initrd_base);
         uint32_t end_prop = cpu_to_be32(pnv->initrd_base + pnv->initrd_size);
@@ -797,20 +811,25 @@ static void *pnv_dt_create(MachineState *machine, int part)
         PNV_CHIP_GET_CLASS(pnv->chips[i])->dt_populate(pnv->chips[i], fdt);
     }
 
-    /* Populate ISA devices on chip 0 */
-    pnv_dt_isa(pnv, fdt);
+    if (!part) {
+        /* Populate ISA devices on chip 0 */
+        pnv_dt_isa(pnv, fdt);
 
-    if (pnv->bmc) {
-        pnv_dt_bmc_sensors(pnv->bmc, fdt);
+        if (pnv->bmc) {
+            pnv_dt_bmc_sensors(pnv->bmc, fdt);
+        }
+
+        /*
+         * Create an extra node for power management on machines that
+         * support it
+         */
+        if (pmc->dt_power_mgt) {
+            pmc->dt_power_mgt(pnv, fdt);
+        }
+
+        /* Advertise support for MPIPL */
+        pnv_dt_mpipl_dump(pnv, fdt);
     }
-
-    /* Create an extra node for power management on machines that support it */
-    if (pmc->dt_power_mgt) {
-        pmc->dt_power_mgt(pnv, fdt);
-    }
-
-    /* Advertise support for MPIPL */
-    pnv_dt_mpipl_dump(pnv, fdt);
 
     /*
      * hrmor node. With the "hrmor" machine option the firmware is entered

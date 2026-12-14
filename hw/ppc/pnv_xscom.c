@@ -297,7 +297,9 @@ int pnv_dt_xscom(PnvChip *chip, void *fdt, int root_offset,
      * PnvXScomInterface objects which can lie a bit deeper than the
      * first layer.
      */
-    object_child_foreach_recursive(OBJECT(chip), xscom_dt_child, &args);
+    if (!PNV_MACHINE(qdev_get_machine())->dt_part) {
+        object_child_foreach_recursive(OBJECT(chip), xscom_dt_child, &args);
+    }
     return 0;
 }
 
