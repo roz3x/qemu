@@ -772,6 +772,24 @@ static void *pnv_dt_create(MachineState *machine)
     /* Advertise support for MPIPL */
     pnv_dt_mpipl_dump(pnv, fdt);
 
+    /*
+     * hrmor node. With the "hrmor" machine option the firmware is entered
+     * with HRMOR already programmed, "offset" is that value and "size" the
+     * RAM that remains reachable through it. Without the option this is a
+     * normal bring-up (HRMOR = 0, nothing relocated): no node, so firmware
+     * and kernel keep a zero offset.
+     */
+    if (pnv->hrmor) {
+        int hnode = fdt_add_subnode(fdt, 0, "hrmor");
+        uint64_t hrmor_offset = cpu_to_fdt64(pnv->hrmor);
+        uint64_t size = cpu_to_fdt64(MACHINE(pnv)->ram_size - pnv->hrmor);
+
+        _FDT(hnode);
+        _FDT((fdt_setprop(fdt, hnode, "offset", &hrmor_offset,
+                          sizeof(hrmor_offset))));
+        _FDT((fdt_setprop(fdt, hnode, "size", &size, sizeof(size))));
+    }
+
     return fdt;
 }
 
@@ -848,11 +866,11 @@ static void pnv_reset(MachineState *machine, ResetType type)
             .thread_size = cpu_to_be32(sizeof(MpiplPreservedCPUState)),
         };
 
-        physical_memory_write(PROC_DUMP_AREA_OFF, &proc_area,
+        physical_memory_write(pnv->hrmor + PROC_DUMP_AREA_OFF, &proc_area,
                 sizeof(proc_area));
     }
 
-    physical_memory_write(PNV_FDT_ADDR, fdt, fdt_totalsize(fdt));
+    physical_memory_write(pnv->hrmor + PNV_FDT_ADDR, fdt, fdt_totalsize(fdt));
 
     /* Free previous device tree set by pnv_init/reset/machine_init_done */
     g_free(machine->fdt);
@@ -1043,16 +1061,18 @@ static uint64_t pnv_chip_get_ram_size(PnvMachineState *pnv, int chip_id)
     MachineState *machine = MACHINE(pnv);
     uint64_t ram_per_chip;
 
-    assert(machine->ram_size >= 1 * GiB);
+    uint64_t ram_size = machine->ram_size - pnv->hrmor;
 
-    ram_per_chip = machine->ram_size / pnv->num_chips;
+    assert(ram_size >= 1 * GiB);
+
+    ram_per_chip = ram_size / pnv->num_chips;
     if (ram_per_chip >= 1 * GiB) {
         return QEMU_ALIGN_DOWN(ram_per_chip, 1 * MiB);
     }
 
     assert(pnv->num_chips > 1);
 
-    ram_per_chip = (machine->ram_size - 1 * GiB) / (pnv->num_chips - 1);
+    ram_per_chip = (ram_size - 1 * GiB) / (pnv->num_chips - 1);
     return chip_id == 0 ? 1 * GiB : QEMU_ALIGN_DOWN(ram_per_chip, 1 * MiB);
 }
 
@@ -1160,14 +1180,15 @@ static void pnv_init(MachineState *machine)
     /* load kernel */
     if (machine->kernel_filename) {
         load_image_targphys(machine->kernel_filename,
-                            KERNEL_LOAD_ADDR, KERNEL_MAX_SIZE, &error_fatal);
+                            pnv->hrmor + KERNEL_LOAD_ADDR, KERNEL_MAX_SIZE,
+                            &error_fatal);
     }
 
     /* load initrd */
     if (machine->initrd_filename) {
         pnv->initrd_base = INITRD_LOAD_ADDR;
         pnv->initrd_size = load_image_targphys(machine->initrd_filename,
-                                               pnv->initrd_base,
+                                               pnv->hrmor + pnv->initrd_base,
                                                INITRD_MAX_SIZE, &error_fatal);
     }
 
@@ -3333,6 +3354,32 @@ static void pnv_machine_set_hb(Object *obj, bool value, Error **errp)
     }
 }
 
+static void pnv_machine_get_hrmor(Object *obj, Visitor *v, const char *name,
+                                  void *opaque, Error **errp)
+{
+    PnvMachineState *pnv = PNV_MACHINE(obj);
+
+    visit_type_size(v, name, &pnv->hrmor, errp);
+}
+
+static void pnv_machine_set_hrmor(Object *obj, Visitor *v, const char *name,
+                                  void *opaque, Error **errp)
+{
+    PnvMachineState *pnv = PNV_MACHINE(obj);
+    uint64_t value;
+
+    if (!visit_type_size(v, name, &value, errp)) {
+        return;
+    }
+    if (value & (value - 1)) {
+        error_setg(errp, "hrmor must be zero or a power of two");
+        return;
+    }
+    pnv->hrmor = value;
+    /* skiboot is loaded at, and every thread starts with HRMOR = this */
+    pnv->fw_load_addr = value;
+}
+
 static void pnv_machine_power8_class_init(ObjectClass *oc, const void *data)
 {
     MachineClass *mc = MACHINE_CLASS(oc);
@@ -3589,6 +3636,13 @@ static void pnv_machine_class_init(ObjectClass *oc, const void *data)
                                    pnv_machine_get_hb, pnv_machine_set_hb);
     object_class_property_set_description(oc, "hb-mode",
                               "Use a hostboot like boot loader");
+
+    object_class_property_add(oc, "hrmor", "size",
+                              pnv_machine_get_hrmor, pnv_machine_set_hrmor,
+                              NULL, NULL);
+    object_class_property_set_description(oc, "hrmor",
+        "Start all threads with HRMOR set and load firmware/kernel/initrd/dtb "
+        "at this offset (power of two, e.g. 4G, 512M or 0x100000000)");
 }
 
 #define DEFINE_PNV8_CHIP_TYPE(type, class_initfn) \

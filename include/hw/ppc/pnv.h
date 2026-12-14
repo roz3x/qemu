@@ -101,6 +101,7 @@ struct PnvMachineState {
     PnvPnor      *pnor;
 
     hwaddr       fw_load_addr;
+    uint64_t     hrmor; /* non-zero: firmware+kernel run HRMOR-relocated from reset */
 
     bool         big_core;
     bool         lpar_per_core;
